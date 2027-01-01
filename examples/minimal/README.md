@@ -38,7 +38,7 @@ module "sns_topic" {
   source = "../../"
 
   sns_topics = {
-    "sns-${var.short}-${var.loc}-${terraform.workspace}-001" = {}
+    "sns-${var.short}-${var.loc}-${terraform.workspace}-min-001" = {}
   }
 }
 ```
