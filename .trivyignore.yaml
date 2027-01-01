@@ -19,16 +19,15 @@
 #     "**/.terraform/modules/s3_bucket/main.tf".
 #   - Where the finding is out of this module's scope, point the justification at the Libre DevOps
 #     module that does address it.
+#
+# Format (uncomment and adapt; keep HEADER.md in sync):
+#
+# misconfigurations:
+#   - id: AVD-AWS-0089
+#     paths:
+#       - "examples/minimal/main.tf"
+#     statement: >-
+#       The example bucket lives for the length of a test run and holds nothing, so it has no
+#       access log bucket. A real stack sets one with the logging input.
 
-misconfigurations:
-  - id: AWS-0136
-    # The second is how Trivy names the same file when an example folder is scanned on its own.
-    paths:
-      - "main.tf"
-      - "../../main.tf"
-    statement: >-
-      The default is the AWS managed key, alias/aws/sns, so that a topic is encrypted without a key
-      that is billed and has to be looked after. The rule asks for a customer managed key on every
-      topic. The module takes one in kms_master_key_id or kms_master_key_ids, warns at plan when an
-      AWS service publishes to a topic without one, and the complete example uses one for both of its
-      topics.
+misconfigurations: []

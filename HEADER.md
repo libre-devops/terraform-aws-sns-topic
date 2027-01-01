@@ -14,7 +14,7 @@
 
 # Terraform AWS SNS Topic
 
-SNS topics keyed by name, with their policy and subscriptions: encrypted, TLS only and signed with SHA256, with the statements that a queue and a KMS key need.
+SNS topics keyed by name, with their policy and subscriptions: encrypted with a key of your own, TLS only and signed with SHA256, with the statements that a queue and a KMS key need.
 
 [![CI](https://github.com/libre-devops/terraform-aws-sns-topic/actions/workflows/ci.yml/badge.svg)](https://github.com/libre-devops/terraform-aws-sns-topic/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/libre-devops/terraform-aws-sns-topic?sort=semver&label=release)](https://github.com/libre-devops/terraform-aws-sns-topic/releases/latest)
@@ -26,20 +26,29 @@ SNS topics keyed by name, with their policy and subscriptions: encrypted, TLS on
 ## Overview
 
 A topic takes a message once and delivers it to everything subscribed to it: queues, functions, HTTPS
-endpoints and people. The key of the `sns_topics` map is the topic's name, and each topic is built
-with these defaults:
+endpoints and people. The key of the `sns_topics` map is the topic's name. Each topic names the KMS key
+that [encrypts its messages](https://docs.aws.amazon.com/sns/latest/dg/sns-server-side-encryption.html),
+which SNS does only when it is asked, and a topic without one is refused at plan:
+
+| Key | Where it goes | Good to know |
+|-----|---------------|--------------|
+| A key of your own, made in the same apply | `kms_master_key_ids` | [The policy it needs](#a-kms-key-of-your-own) is an output of this module. |
+| A key of your own that exists already | `kms_master_key_id` of the topic | By ARN, id or alias. |
+| The AWS managed key | `kms_master_key_id = "alias/aws/sns"` | No charge. Its policy [cannot be changed](https://docs.aws.amazon.com/kms/latest/developerguide/concepts.html), so no AWS service and no other account can publish under it. |
+| None | `kms_master_key_id = ""` | Leaves the [disk encryption](https://docs.aws.amazon.com/sns/latest/dg/sns-data-encryption.html) of SNS. |
+
+The rest of a topic is built with these defaults:
 
 | Setting | Default | Why |
 |---------|---------|-----|
-| `kms_master_key_id` | `alias/aws/sns` | Messages are [encrypted with a KMS key](https://docs.aws.amazon.com/sns/latest/dg/sns-server-side-encryption.html), which SNS does only when it is asked. This one is the AWS managed key, and an AWS service cannot publish under it: give it [a key of your own](#a-kms-key-of-your-own). `""` uses no key, and leaves the [disk encryption](https://docs.aws.amazon.com/sns/latest/dg/sns-data-encryption.html) of SNS. |
 | `enforce_tls` | true | The topic policy [denies every message published without TLS](https://docs.aws.amazon.com/sns/latest/dg/sns-security-best-practices.html#enforce-encryption-data-in-transit). |
 | `signature_version` | 2 | What the topic sends is [signed with SHA256](https://docs.aws.amazon.com/sns/latest/dg/sns-verify-signature-of-message.html). SNS uses 1, which is SHA1. |
 | `policy_statements` | none | Nobody outside the account can publish. IAM decides for the identities inside it. |
 | `policy_statements.*.source_accounts` | this account | A service cannot publish for an alarm, bucket or rule in somebody else's account. |
 
-Each default can be changed for a topic. The module warns at plan when a topic has no key or does not ask for TLS, when a
-service is let in that cannot use the topic's key, and about `http` and email subscriptions. Every other
-setting is left to SNS unless you give it.
+Each default can be changed for a topic. The module warns at plan when a topic has no key or the AWS
+managed key, when it does not ask for TLS, when a service is let in that cannot use the topic's key, and
+about `http` and email subscriptions. Every other setting is left to SNS unless you give it.
 
 The outputs are maps by topic name. `arns` is what other modules take as the topic: it is written from
 the name, so it is known at plan, and it waits for the topic policy. `names`, `ids`, `policies` and
@@ -138,7 +147,8 @@ replay, at a charge, and a topic with one cannot be deleted until it is taken of
   [closed to new customers](https://docs.aws.amazon.com/sns/latest/dg/sns-message-data-protection-availability-change.html) since 30 April 2026.
 - A standard topic is charged by the request: [the first million each month are free](https://aws.amazon.com/sns/pricing/),
   every 64 KB of a message is a request, and delivery to SQS and Lambda has no charge. A FIFO topic has
-  rates of its own. A key of your own is [a dollar a month](https://aws.amazon.com/kms/pricing/).
+  rates of its own. A key of your own is [a dollar a month](https://aws.amazon.com/kms/pricing/), for as
+  many topics as use it.
 - A new name makes a new topic, and [the subscriptions of the old one go with it](https://docs.aws.amazon.com/sns/latest/api/API_DeleteTopic.html).
 
 ## Azure equivalent
@@ -215,7 +225,7 @@ module "sqs_queue" {
 
 ## Examples
 
-- [`examples/minimal`](./examples/minimal) - one topic with the defaults.
+- [`examples/minimal`](./examples/minimal) - one topic with the defaults, and its key.
 - [`examples/complete`](./examples/complete) - a topic that EventBridge publishes to, with a queue that
   takes some of its messages, and a FIFO topic with a FIFO queue, both under a key of your own.
 
@@ -265,7 +275,7 @@ below so the reason is auditable.
 
 | Trivy ID | Resource | Finding | Justification |
 |----------|----------|---------|---------------|
-| AWS-0136 | `aws_sns_topic.this` in `main.tf` | Topic encryption does not use a customer managed key | The default is the AWS managed key, so that a topic is encrypted without a key that is billed and has to be looked after. Give a key of your own in `kms_master_key_id` or `kms_master_key_ids`, as the complete example does for both of its topics. The module warns at plan when an AWS service publishes to a topic without one. |
+| _None_   |          |         |               |
 
 To add an exception: add an entry to `.trivyignore.yaml` (`id`, optional `paths` to scope it, and a
 `statement` recording why), then add a matching row here. Both the file and this table are reviewed

@@ -1,6 +1,7 @@
-# SNS topics keyed by name, with their policy and subscriptions, and with secure defaults: encrypted,
-# TLS only, signed with SHA256, and open to nobody outside the account. The module also writes what a
-# topic needs from others, as outputs: the statements of a subscribed queue and of a KMS key.
+# SNS topics keyed by name, with their policy and subscriptions, and with secure defaults: TLS only,
+# signed with SHA256, and open to nobody outside the account. Each topic names its KMS key. The module
+# also writes what a topic needs from others, as outputs: the statements of a subscribed queue and of
+# a KMS key.
 
 # The partition and the Region are in the provider already. The account id is asked of AWS.
 data "aws_partition" "current" {}
@@ -175,9 +176,10 @@ locals {
     }
   ]...)
 
-  # For the checks. A topic in kms_master_key_ids has a key of its own, whose ARN may not be known yet.
-  unencrypted_topics = [for name, t in var.sns_topics : name if !contains(keys(var.kms_master_key_ids), name) && t.kms_master_key_id == ""]
-  managed_key_topics = [for name, t in var.sns_topics : name if !contains(keys(var.kms_master_key_ids), name) && endswith(t.kms_master_key_id, "alias/aws/sns")]
+  # For the checks. A topic in kms_master_key_ids has a key of its own, whose ARN may not be known yet,
+  # and no kms_master_key_id.
+  unencrypted_topics = [for name, t in var.sns_topics : name if t.kms_master_key_id == ""]
+  managed_key_topics = [for name, t in var.sns_topics : name if t.kms_master_key_id == null ? false : endswith(t.kms_master_key_id, "alias/aws/sns")]
 
   # The services that a topic's policy lets in. The statements of policy can each have another shape.
   publishing_services = {

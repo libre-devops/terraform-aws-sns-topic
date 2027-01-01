@@ -3,7 +3,8 @@ variable "kms_master_key_ids" {
     Map of topic name to the KMS key that encrypts its messages, for a key made in the same apply with
     this module's kms_key_policy_statements in its policy. It is not in sns_topics because the key's
     policy is worked out from sns_topics, and Terraform refuses the circle. Give a key that exists
-    already here or as kms_master_key_id on the topic, not both.
+    already here or as kms_master_key_id on the topic, not both. Every topic needs a key in one of
+    the two.
   EOT
   type        = map(string)
   default     = {}
@@ -18,12 +19,18 @@ variable "kms_master_key_ids" {
     condition = alltrue([
       for key in values(var.kms_master_key_ids) : can(regex("^((arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:)?alias/[a-zA-Z0-9/_-]+|(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/)?[a-zA-Z0-9-]+)$", key)) && !endswith(key, "alias/aws/sns")
     ])
-    error_message = "Each value of kms_master_key_ids must be the ARN, the id or the alias of a KMS key of your own (the arns output of libre-devops/kms-key/aws). alias/aws/sns is the default of a topic and needs no entry."
+    error_message = "Each value of kms_master_key_ids must be the ARN, the id or the alias of a KMS key of your own (the arns output of libre-devops/kms-key/aws). The AWS managed key, alias/aws/sns, goes in kms_master_key_id of the topic."
   }
 
   validation {
-    condition     = alltrue([for name in keys(var.kms_master_key_ids) : try(var.sns_topics[name].kms_master_key_id, "alias/aws/sns") == "alias/aws/sns"])
+    condition     = alltrue([for name in keys(var.kms_master_key_ids) : try(var.sns_topics[name].kms_master_key_id, null) == null])
     error_message = "A topic has its key twice: set kms_master_key_id on the topic or an entry in kms_master_key_ids, not both."
+  }
+
+  # The rule is here and not on sns_topics, which the key's policy is worked out from.
+  validation {
+    condition     = alltrue([for name, t in var.sns_topics : t.kms_master_key_id != null || contains(keys(var.kms_master_key_ids), name)])
+    error_message = "Each topic needs a KMS key: kms_master_key_id on the topic for a key that exists already, or an entry in kms_master_key_ids for a key made in the same apply. These topics have neither: ${join(", ", [for name, t in var.sns_topics : name if t.kms_master_key_id == null && !contains(keys(var.kms_master_key_ids), name)])}."
   }
 }
 
@@ -39,11 +46,13 @@ variable "sns_topics" {
     A name that ends in .fifo makes a FIFO topic, and the ending counts in the 256. fifo_topic = true
     makes one too, and adds the ending to a name without it. A new name makes a new topic.
 
+    THE KEY: every topic names the KMS key that encrypts its messages, and a topic without one is
+    refused. kms_master_key_id takes a key that exists already, by ARN, id or alias. A key made in
+    the same apply goes in kms_master_key_ids. "alias/aws/sns" is the AWS managed key, which has no
+    charge, and which no AWS service and no other account can publish under. "" uses no key, and
+    leaves the disk encryption of SNS.
+
     Secure defaults, each of which can be changed for a topic:
-    - kms_master_key_id = "alias/aws/sns": messages are encrypted with the AWS managed key. No AWS
-      service can publish to a topic under that key, so give a key of your own where one has to, by
-      ARN, id or alias. A key made in the same apply goes in kms_master_key_ids. "" uses no key, and
-      leaves the disk encryption of SNS.
     - enforce_tls = true: the topic policy denies every message that is published without TLS.
     - signature_version = 2: what the topic sends is signed with SHA256. 1 is SHA1.
 
@@ -98,7 +107,7 @@ variable "sns_topics" {
     tracing_config       = optional(string)
     delivery_policy      = optional(string)
 
-    kms_master_key_id      = optional(string, "alias/aws/sns")
+    kms_master_key_id      = optional(string)
     data_protection_policy = optional(string)
 
     enforce_tls = optional(bool, true)
@@ -160,7 +169,7 @@ variable "sns_topics" {
 
   validation {
     condition = alltrue([
-      for t in values(var.sns_topics) : can(regex("^((arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:)?alias/[a-zA-Z0-9/_-]+|(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/)?[a-zA-Z0-9-]+)?$", t.kms_master_key_id))
+      for t in values(var.sns_topics) : t.kms_master_key_id == null ? true : can(regex("^((arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:)?alias/[a-zA-Z0-9/_-]+|(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/)?[a-zA-Z0-9-]+)?$", t.kms_master_key_id))
     ])
     error_message = "kms_master_key_id must be the ARN, the id or the alias of a KMS key (the arns output of libre-devops/kms-key/aws), or \"\" for none."
   }

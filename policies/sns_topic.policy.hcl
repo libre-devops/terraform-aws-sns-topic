@@ -16,7 +16,7 @@ resource_policy "aws_sns_topic" "encrypted" {
   enforce {
     # SNS uses no KMS key when the argument is left out.
     condition     = attrs.kms_master_key_id != null && attrs.kms_master_key_id != ""
-    error_message = "Set kms_master_key_id to alias/aws/sns, or to a KMS key of your own when an AWS service publishes to the topic, so that messages are encrypted with a KMS key."
+    error_message = "Set kms_master_key_id to a KMS key of your own, so that messages are encrypted with a KMS key."
   }
 }
 

@@ -38,13 +38,19 @@ mock_provider "aws" {
   }
 }
 
+# The key is given beside the topic, as one that is made in the same apply is. A run with other topics,
+# or with a key on the topic, gives kms_master_key_ids of its own.
 variables {
   sns_topics = {
     "sns-ldo-euw2-tst-alerts" = {}
   }
+
+  kms_master_key_ids = {
+    "sns-ldo-euw2-tst-alerts" = "alias/alerts"
+  }
 }
 
-# What the module builds from the required inputs: a name.
+# What the module builds from the required inputs: a name and a key.
 run "secure_defaults" {
   command = plan
 
@@ -54,8 +60,8 @@ run "secure_defaults" {
   }
 
   assert {
-    condition     = aws_sns_topic.this["sns-ldo-euw2-tst-alerts"].kms_master_key_id == "alias/aws/sns"
-    error_message = "A topic should be encrypted with the AWS managed key by default."
+    condition     = aws_sns_topic.this["sns-ldo-euw2-tst-alerts"].kms_master_key_id == "alias/alerts"
+    error_message = "A topic should be encrypted with the key it was given."
   }
 
   assert {
@@ -92,7 +98,8 @@ run "settings_pass_through" {
   command = plan
 
   variables {
-    region = "eu-west-1"
+    region             = "eu-west-1"
+    kms_master_key_ids = {}
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
         display_name           = "Alerts"
@@ -176,6 +183,7 @@ run "fifo_topics" {
   command = plan
 
   variables {
+    kms_master_key_ids = { "sns-ldo-euw2-tst-orders.fifo" = "alias/orders", "sns-ldo-euw2-tst-stock" = "alias/orders" }
     sns_topics = {
       "sns-ldo-euw2-tst-orders.fifo" = {
         content_based_deduplication = true
@@ -362,7 +370,8 @@ run "warns_without_encryption" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "" } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "" } }
   }
 
   expect_failures = [check.topics_are_encrypted]
@@ -372,7 +381,8 @@ run "warns_without_topics" {
   command = plan
 
   variables {
-    sns_topics = {}
+    kms_master_key_ids = {}
+    sns_topics         = {}
   }
 
   assert {
@@ -383,18 +393,65 @@ run "warns_without_topics" {
   expect_failures = [check.has_sns_topics]
 }
 
+run "refuses_a_topic_without_a_key" {
+  command = plan
+
+  variables {
+    kms_master_key_ids = {}
+  }
+
+  expect_failures = [var.kms_master_key_ids]
+}
+
+# A key on the topic is enough, and the managed key can be asked for by name.
+run "warns_about_the_managed_key" {
+  command = plan
+
+  variables {
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "alias/aws/sns" } }
+  }
+
+  assert {
+    condition     = aws_sns_topic.this["sns-ldo-euw2-tst-alerts"].kms_master_key_id == "alias/aws/sns"
+    error_message = "A topic should have the AWS managed key when it is asked for."
+  }
+
+  expect_failures = [check.topics_have_a_key_of_their_own]
+}
+
+# No expect_failures: a key of your own, on the topic or beside it, gets no warning.
+run "no_warning_for_a_key_of_your_own" {
+  command = plan
+
+  variables {
+    kms_master_key_ids = { "sns-ldo-euw2-tst-alerts" = "alias/alerts" }
+    sns_topics = {
+      "sns-ldo-euw2-tst-alerts" = {}
+      "sns-ldo-euw2-tst-orders" = { kms_master_key_id = "1234abcd-12ab-34cd-56ef-1234567890ab" }
+    }
+  }
+
+  assert {
+    condition     = aws_sns_topic.this["sns-ldo-euw2-tst-alerts"].kms_master_key_id == "alias/alerts" && aws_sns_topic.this["sns-ldo-euw2-tst-orders"].kms_master_key_id == "1234abcd-12ab-34cd-56ef-1234567890ab"
+    error_message = "Each topic should have its key, from the topic or from kms_master_key_ids."
+  }
+}
+
 run "warns_when_a_service_cannot_use_the_managed_key" {
   command = plan
 
   variables {
+    kms_master_key_ids = {}
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
+        kms_master_key_id = "alias/aws/sns"
         policy_statements = { Alarms = { services = ["cloudwatch.amazonaws.com"] } }
       }
     }
   }
 
-  expect_failures = [check.services_can_use_the_key]
+  expect_failures = [check.services_can_use_the_key, check.topics_have_a_key_of_their_own]
 }
 
 # The statements are of four shapes, which a check that puts them in one list could not hold.
@@ -402,6 +459,7 @@ run "warns_when_a_service_in_a_policy_of_mixed_shapes_cannot_use_the_managed_key
   command = plan
 
   variables {
+    kms_master_key_ids = {}
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
         kms_master_key_id = "arn:aws:kms:eu-west-2:111122223333:alias/aws/sns"
@@ -423,16 +481,18 @@ run "warns_when_a_service_in_a_policy_of_mixed_shapes_cannot_use_the_managed_key
     error_message = "Every service that the policy lets in should be found, whatever the shape of its statement."
   }
 
-  expect_failures = [check.services_can_use_the_key]
+  expect_failures = [check.services_can_use_the_key, check.topics_have_a_key_of_their_own]
 }
 
-# No expect_failures: a check that warned here would fail the run.
+# Only the warning about the key is expected: one about a service would fail the run.
 run "no_warning_for_a_policy_of_mixed_shapes_without_a_service" {
   command = plan
 
   variables {
+    kms_master_key_ids = {}
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
+        kms_master_key_id = "alias/aws/sns"
         policy = jsonencode({
           Version = "2012-10-17"
           Statement = [
@@ -443,6 +503,8 @@ run "no_warning_for_a_policy_of_mixed_shapes_without_a_service" {
       }
     }
   }
+
+  expect_failures = [check.topics_have_a_key_of_their_own]
 }
 
 run "warns_about_http" {
@@ -480,6 +542,7 @@ run "subscriptions_from_both_inputs" {
   command = plan
 
   variables {
+    kms_master_key_ids = { "sns-ldo-euw2-tst-alerts" = "alias/alerts", "sns-ldo-euw2-tst-orders.fifo" = "alias/alerts" }
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
         subscriptions = {
@@ -678,10 +741,11 @@ run "takes_the_longest_names" {
   command = plan
 
   variables {
+    kms_master_key_ids = {}
     sns_topics = {
-      (join("", [for i in range(256) : "a"]))                    = {}
-      (join("", concat([for i in range(251) : "b"], [".fifo"]))) = {}
-      (join("", [for i in range(251) : "c"]))                    = { fifo_topic = true }
+      (join("", [for i in range(256) : "a"]))                    = { kms_master_key_id = "alias/alerts" }
+      (join("", concat([for i in range(251) : "b"], [".fifo"]))) = { kms_master_key_id = "alias/alerts" }
+      (join("", [for i in range(251) : "c"]))                    = { kms_master_key_id = "alias/alerts", fifo_topic = true }
     }
   }
 
@@ -695,7 +759,8 @@ run "refuses_a_name_that_is_too_long" {
   command = plan
 
   variables {
-    sns_topics = { (join("", [for i in range(257) : "a"])) = {} }
+    kms_master_key_ids = {}
+    sns_topics         = { (join("", [for i in range(257) : "a"])) = { kms_master_key_id = "alias/alerts" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -705,7 +770,8 @@ run "refuses_a_fifo_name_that_is_too_long" {
   command = plan
 
   variables {
-    sns_topics = { (join("", concat([for i in range(252) : "a"], [".fifo"]))) = {} }
+    kms_master_key_ids = {}
+    sns_topics         = { (join("", concat([for i in range(252) : "a"], [".fifo"]))) = { kms_master_key_id = "alias/alerts" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -715,7 +781,8 @@ run "refuses_a_name_that_is_too_long_once_fifo_is_added" {
   command = plan
 
   variables {
-    sns_topics = { (join("", [for i in range(252) : "a"])) = { fifo_topic = true } }
+    kms_master_key_ids = {}
+    sns_topics         = { (join("", [for i in range(252) : "a"])) = { kms_master_key_id = "alias/alerts", fifo_topic = true } }
   }
 
   expect_failures = [var.sns_topics]
@@ -725,7 +792,8 @@ run "refuses_characters_sns_does_not_take" {
   command = plan
 
   variables {
-    sns_topics = { "sns.ldo.alerts" = {} }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns.ldo.alerts" = { kms_master_key_id = "alias/alerts" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -735,7 +803,8 @@ run "refuses_a_standard_topic_with_the_fifo_ending" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { fifo_topic = false } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", fifo_topic = false } }
   }
 
   expect_failures = [var.sns_topics]
@@ -745,7 +814,8 @@ run "refuses_two_topics_with_one_name_once_fifo_is_added" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { fifo_topic = true }, "sns-ldo-euw2-tst-alerts.fifo" = {} }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "alias/alerts", fifo_topic = true }, "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -755,7 +825,8 @@ run "refuses_a_key_that_is_not_a_key" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "arn:aws:s3:::alerts" } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts" = { kms_master_key_id = "arn:aws:s3:::alerts" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -835,7 +906,8 @@ run "refuses_a_throughput_scope_sns_does_not_have" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { fifo_throughput_scope = "Queue" } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", fifo_throughput_scope = "Queue" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -855,7 +927,8 @@ run "refuses_active_tracing_on_a_fifo_topic" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { tracing_config = "Active" } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", tracing_config = "Active" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -905,7 +978,8 @@ run "refuses_an_archive_policy_that_is_not_json" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { archive_policy = "30 days" } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", archive_policy = "30 days" } }
   }
 
   expect_failures = [var.sns_topics]
@@ -945,7 +1019,7 @@ run "refuses_a_policy_and_statements" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy = jsonencode({ Statement = [] }), kms_master_key_id = "alias/alerts", policy_statements = { Alarms = { services = ["cloudwatch.amazonaws.com"] } } } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy = jsonencode({ Statement = [] }), policy_statements = { Alarms = { services = ["cloudwatch.amazonaws.com"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -955,7 +1029,7 @@ run "refuses_a_statement_label_that_is_not_a_sid" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { "my-alarms" = { aws_principals = ["444455556666"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { "my-alarms" = { aws_principals = ["444455556666"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -965,7 +1039,7 @@ run "refuses_a_statement_for_nobody" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = {} }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = {} } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -975,7 +1049,7 @@ run "refuses_a_service_that_is_not_a_principal" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["cloudwatch"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["cloudwatch"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -985,7 +1059,7 @@ run "refuses_a_principal_that_is_everybody" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["*"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["*"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -995,7 +1069,7 @@ run "refuses_a_principal_with_a_wildcard" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["arn:aws:iam::444455556666:role/*"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["arn:aws:iam::444455556666:role/*"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1005,7 +1079,7 @@ run "refuses_a_service_that_can_publish_for_anybody" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["cloudwatch.amazonaws.com"], source_accounts = [] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["cloudwatch.amazonaws.com"], source_accounts = [] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1015,7 +1089,7 @@ run "refuses_sources_without_a_service" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["444455556666"], source_arns = ["arn:aws:s3:::uploads"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["444455556666"], source_arns = ["arn:aws:s3:::uploads"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1025,7 +1099,7 @@ run "refuses_a_source_that_is_not_an_arn" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], source_arns = ["uploads"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], source_arns = ["uploads"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1035,7 +1109,7 @@ run "refuses_a_source_account_that_is_not_an_id" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], source_accounts = ["partner"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], source_accounts = ["partner"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1045,7 +1119,7 @@ run "refuses_an_action_of_another_service" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = ["sqs:SendMessage"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = ["sqs:SendMessage"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1055,7 +1129,7 @@ run "refuses_a_wildcard_action" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = ["sns:*"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = ["sns:*"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1065,7 +1139,7 @@ run "refuses_a_statement_with_no_actions" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = [] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], actions = [] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1075,7 +1149,7 @@ run "refuses_a_condition_without_a_value" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], conditions = [{ test = "StringEquals", variable = "aws:SourceVpce", values = [] }] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], conditions = [{ test = "StringEquals", variable = "aws:SourceVpce", values = [] }] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1085,7 +1159,7 @@ run "refuses_a_condition_that_is_there_twice" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["444455556666"], conditions = [{ test = "StringEquals", variable = "aws:SourceVpce", values = ["vpce-1"] }, { test = "StringEquals", variable = "aws:sourcevpce", values = ["vpce-2"] }] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { aws_principals = ["444455556666"], conditions = [{ test = "StringEquals", variable = "aws:SourceVpce", values = ["vpce-1"] }, { test = "StringEquals", variable = "aws:sourcevpce", values = ["vpce-2"] }] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1095,7 +1169,7 @@ run "refuses_a_condition_that_widens_the_source_account" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], conditions = [{ test = "StringEquals", variable = "aws:SourceAccount", values = ["444455556666"] }] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { Alarms = { services = ["s3.amazonaws.com"], conditions = [{ test = "StringEquals", variable = "aws:SourceAccount", values = ["444455556666"] }] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1105,7 +1179,7 @@ run "refuses_a_statement_with_the_sid_of_the_tls_statement" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { DenyInsecureTransport = { aws_principals = ["444455556666"] } }, kms_master_key_id = "alias/alerts" } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { policy_statements = { DenyInsecureTransport = { aws_principals = ["444455556666"] } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -1125,7 +1199,7 @@ run "refuses_a_key_for_a_topic_that_is_not_there" {
   command = plan
 
   variables {
-    kms_master_key_ids = { "sns-ldo-euw2-tst-other" = "alias/alerts" }
+    kms_master_key_ids = { "sns-ldo-euw2-tst-alerts" = "alias/alerts", "sns-ldo-euw2-tst-other" = "alias/alerts" }
   }
 
   expect_failures = [var.kms_master_key_ids]
@@ -1197,7 +1271,8 @@ run "refuses_a_function_on_a_fifo_topic" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { subscriptions = { one = { protocol = "lambda", endpoint = "arn:aws:lambda:eu-west-2:111122223333:function:alerts" } } } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", subscriptions = { one = { protocol = "lambda", endpoint = "arn:aws:lambda:eu-west-2:111122223333:function:alerts" } } } }
   }
 
   expect_failures = [var.subscriptions]
@@ -1247,7 +1322,8 @@ run "refuses_a_replay_policy_that_is_not_json" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { subscriptions = { one = { protocol = "sqs", endpoint = "arn:aws:sqs:eu-west-2:111122223333:alerts", replay_policy = "yesterday" } } } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", subscriptions = { one = { protocol = "sqs", endpoint = "arn:aws:sqs:eu-west-2:111122223333:alerts", replay_policy = "yesterday" } } } }
   }
 
   expect_failures = [var.subscriptions]
@@ -1297,7 +1373,8 @@ run "refuses_a_standard_dead_letter_queue_for_a_fifo_topic" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts.fifo" = { subscriptions = { one = { protocol = "sqs", endpoint = "arn:aws:sqs:eu-west-2:111122223333:alerts", dead_letter_queue_arn = "arn:aws:sqs:eu-west-2:111122223333:undelivered" } } } }
+    kms_master_key_ids = {}
+    sns_topics         = { "sns-ldo-euw2-tst-alerts.fifo" = { kms_master_key_id = "alias/alerts", subscriptions = { one = { protocol = "sqs", endpoint = "arn:aws:sqs:eu-west-2:111122223333:alerts", dead_letter_queue_arn = "arn:aws:sqs:eu-west-2:111122223333:undelivered" } } } }
   }
 
   expect_failures = [var.subscriptions]

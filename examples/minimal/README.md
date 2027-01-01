@@ -14,12 +14,17 @@
 
 # Minimal example
 
-The smallest valid call to this module: one topic, encrypted with the AWS managed key, TLS only and
-signed with SHA256. Nothing is subscribed to it, and only the identities of the account can publish.
+The smallest valid call to this module: one topic and the KMS key that encrypts its messages, TLS only
+and signed with SHA256. Nothing is subscribed to it, and only the identities of the account can publish.
 The environment comes from the Terraform workspace (`terraform.workspace`), not a variable. Run it with
 `just e2e minimal`, which applies the stack then always destroys it.
 
-It has no charge: SNS is charged by the request, and nothing publishes to the topic.
+The key's policy is made from the `kms_key_policy_statements` output of this module, and the key is
+given back in `kms_master_key_ids`. Inside `sns_topics` it would be a cycle to Terraform.
+
+The topic has no charge: SNS is charged by the request, and nothing publishes to it. The KMS key costs a
+dollar a month, billed pro rata by the hour, and stays pending deletion for 30 days after a destroy,
+which costs nothing.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)
 
@@ -29,16 +34,37 @@ It has no charge: SNS is charged by the request, and nothing publishes to the to
 ```hcl
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
+
+  key_name   = "kms-${var.short}-${var.loc}-${terraform.workspace}-sns-min-001"
+  topic_name = "sns-${var.short}-${var.loc}-${terraform.workspace}-min-001"
 }
 
-# Minimal call: one topic, required inputs only. It is encrypted with the AWS managed key, takes
-# messages over TLS only, from the identities of this account, and signs what it sends with SHA256.
-# The environment comes from the Terraform workspace (terraform.workspace), not a variable.
+# The topic's key. Its policy is made from the topic module's output, and lets Amazon SNS use the key
+# for this topic only.
+module "kms" {
+  source  = "libre-devops/kms-key/aws"
+  version = "~> 6.0"
+
+  kms_keys = {
+    (local.key_name) = {
+      policy_statements = module.sns_topic.kms_key_policy_statements[local.topic_name]
+    }
+  }
+}
+
+# Minimal call: one topic and its key, required inputs only. It takes messages over TLS only, from
+# the identities of this account, and signs what it sends with SHA256. The environment comes from the
+# Terraform workspace (terraform.workspace), not a variable.
 module "sns_topic" {
   source = "../../"
 
   sns_topics = {
-    "sns-${var.short}-${var.loc}-${terraform.workspace}-min-001" = {}
+    (local.topic_name) = {}
+  }
+
+  # The key is made from this module's output, so it is given beside sns_topics.
+  kms_master_key_ids = {
+    (local.topic_name) = module.kms.arns[local.key_name]
   }
 }
 ```
@@ -58,6 +84,7 @@ No providers.
 
 | Name | Source | Version |
 | ---- | ------ | ------- |
+| <a name="module_kms"></a> [kms](#module\_kms) | libre-devops/kms-key/aws | ~> 6.0 |
 | <a name="module_sns_topic"></a> [sns\_topic](#module\_sns\_topic) | ../../ | n/a |
 
 ## Resources

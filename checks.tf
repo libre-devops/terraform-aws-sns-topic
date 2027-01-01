@@ -9,11 +9,19 @@ check "has_sns_topics" {
   }
 }
 
-# Encryption with a KMS key is the baseline, and with the AWS managed key it is one setting.
+# Encryption with a KMS key is the baseline.
 check "topics_are_encrypted" {
   assert {
     condition     = length(local.unencrypted_topics) == 0
     error_message = "These topics have kms_master_key_id = \"\", so their messages are not encrypted with a KMS key: ${join(", ", local.unencrypted_topics)}."
+  }
+}
+
+# The AWS managed key encrypts, and nobody can say who may use it.
+check "topics_have_a_key_of_their_own" {
+  assert {
+    condition     = length(local.managed_key_topics) == 0
+    error_message = "These topics are encrypted with the AWS managed key, alias/aws/sns, whose policy cannot be changed, so no AWS service and no other account can publish to them: ${join(", ", local.managed_key_topics)}."
   }
 }
 
