@@ -1,0 +1,18 @@
+# Provider arguments and blocks this module deliberately does not expose.
+#
+# `just schema-coverage` (and CI) compares every resource in the module with the provider schema and
+# fails on any argument or block the module does not set, any deprecated or removed one it still
+# sets, and a missing timeouts block. A deprecated argument that is left out is not a gap. A gap
+# left on purpose is listed here with the reason, so the decision is reviewed in the pull request.
+# path is the resource type, then the argument or block, with nested blocks separated by dots. An
+# entry that no longer matches a gap fails the check too.
+
+exclusions:
+  - path: aws_sns_topic.name_prefix
+    reason: >-
+      The map key is the topic's name in this module, so name is always given in full. name_prefix
+      makes a generated name and cannot be set together with name.
+  - path: aws_sns_topic.policy
+    reason: >-
+      The topic policy is set by the separate aws_sns_topic_policy resource. The two on one topic
+      would overwrite each other.

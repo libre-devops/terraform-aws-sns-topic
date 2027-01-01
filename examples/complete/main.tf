@@ -1,0 +1,128 @@
+locals {
+  region = lookup(var.regions, var.loc, "eu-west-2")
+
+  key_name = "kms-${var.short}-${var.loc}-${terraform.workspace}-sns-001"
+
+  events_topic = "sns-${var.short}-${var.loc}-${terraform.workspace}-001"
+  orders_topic = "sns-${var.short}-${var.loc}-${terraform.workspace}-002.fifo"
+
+  events_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-001"
+  undelivered_queue = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-002"
+  orders_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-003.fifo"
+}
+
+module "tags" {
+  source  = "libre-devops/tags/aws"
+  version = "~> 6.0"
+
+  environment = "prd"
+  cost_centre = "1888/67"
+  owner       = "platform@example.com"
+
+  deployed_branch = var.deployed_branch
+  deployed_repo   = var.deployed_repo
+
+  additional_tags = {
+    Application = "terraform-aws-sns-topic"
+    ManagedBy   = "Terraform"
+  }
+}
+
+# The key of both topics. EventBridge cannot use the AWS managed key, and this key's policy lets it
+# in. It is billed pro rata, by the hour, and not at all while it waits to be deleted: 7 days, the
+# shortest AWS allows.
+module "kms" {
+  source  = "libre-devops/kms-key/aws"
+  version = "~> 6.0"
+
+  region = local.region
+  tags   = module.tags.tags
+
+  kms_keys = {
+    (local.key_name) = {
+      description             = "Messages of ${local.events_topic} and ${local.orders_topic}."
+      deletion_window_in_days = 7
+      policy_statements       = concat(module.sns_topic.kms_key_policy_statements[local.events_topic], module.sns_topic.kms_key_policy_statements[local.orders_topic])
+    }
+  }
+}
+
+# The queues. Each lets its own topic send to it and no other.
+module "sqs_queue" {
+  source  = "libre-devops/sqs-queue/aws"
+  version = "~> 6.1"
+
+  region = local.region
+  tags   = module.tags.tags
+
+  queues = {
+    (local.events_queue) = {
+      senders = module.sns_topic.queue_policy_statements[local.events_topic]
+    }
+
+    # Where the topic leaves what it could not deliver to the first queue.
+    (local.undelivered_queue) = {
+      is_dead_letter_queue      = true
+      message_retention_seconds = 1209600
+      senders                   = module.sns_topic.queue_policy_statements[local.events_topic]
+    }
+
+    (local.orders_queue) = {
+      senders = module.sns_topic.queue_policy_statements[local.orders_topic]
+    }
+  }
+}
+
+# Complete call: a topic that EventBridge publishes to, with a queue that takes some of its messages,
+# and a FIFO topic with a FIFO queue, both under a key of your own.
+module "sns_topic" {
+  source = "../../"
+
+  region = local.region
+  tags   = module.tags.tags
+
+  sns_topics = {
+    # The rules of this account may publish, and those of no other account.
+    (local.events_topic) = {
+      policy_statements = {
+        EventBridge = { services = ["events.amazonaws.com"] }
+      }
+
+      tags = { Component = "Events" }
+    }
+
+    # The name makes it a FIFO topic. The same body again within 5 minutes is not delivered twice.
+    (local.orders_topic) = {
+      content_based_deduplication = true
+    }
+  }
+
+  # The key and the queues are made from this module's outputs, so they are given apart from
+  # sns_topics.
+  kms_master_key_ids = {
+    (local.events_topic) = module.kms.arns[local.key_name]
+    (local.orders_topic) = module.kms.arns[local.key_name]
+  }
+
+  subscriptions = {
+    # The queue gets the event as EventBridge wrote it, and only those of AWS Health.
+    (local.events_topic) = {
+      health-events = {
+        protocol              = "sqs"
+        endpoint              = module.sqs_queue.arns[local.events_queue]
+        raw_message_delivery  = true
+        filter_policy         = jsonencode({ source = ["aws.health"] })
+        filter_policy_scope   = "MessageBody"
+        dead_letter_queue_arn = module.sqs_queue.arns[local.undelivered_queue]
+      }
+    }
+
+    (local.orders_topic) = {
+      orders = {
+        protocol             = "sqs"
+        endpoint             = module.sqs_queue.arns[local.orders_queue]
+        raw_message_delivery = true
+      }
+    }
+  }
+}
