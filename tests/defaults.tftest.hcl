@@ -139,6 +139,7 @@ run "delivery_status_logging" {
   variables {
     sns_topics = {
       "sns-ldo-euw2-tst-alerts" = {
+        role = { create = false }
         delivery_status_logging = {
           for family in ["application", "firehose", "http", "lambda", "sqs"] : family => {
             success_feedback_role_arn    = "arn:aws:iam::111122223333:role/${family}-success"
@@ -938,7 +939,7 @@ run "refuses_logging_for_a_kind_sns_does_not_log" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { delivery_status_logging = { email = { failure_feedback_role_arn = "arn:aws:iam::111122223333:role/logs" } } } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { role = { create = false }, delivery_status_logging = { email = { failure_feedback_role_arn = "arn:aws:iam::111122223333:role/logs" } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -948,7 +949,7 @@ run "refuses_a_logging_role_that_is_not_a_role" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { delivery_status_logging = { sqs = { failure_feedback_role_arn = "arn:aws:s3:::logs" } } } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { role = { create = false }, delivery_status_logging = { sqs = { failure_feedback_role_arn = "arn:aws:s3:::logs" } } } }
   }
 
   expect_failures = [var.sns_topics]
@@ -958,17 +959,17 @@ run "refuses_a_sample_rate_above_100" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { delivery_status_logging = { sqs = { success_feedback_role_arn = "arn:aws:iam::111122223333:role/logs", success_feedback_sample_rate = 101 } } } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { role = { create = false }, delivery_status_logging = { sqs = { success_feedback_role_arn = "arn:aws:iam::111122223333:role/logs", success_feedback_sample_rate = 101 } } } }
   }
 
   expect_failures = [var.sns_topics]
 }
 
-run "refuses_a_sample_rate_without_a_role" {
+run "refuses_a_sample_rate_without_a_role_for_successes" {
   command = plan
 
   variables {
-    sns_topics = { "sns-ldo-euw2-tst-alerts" = { delivery_status_logging = { sqs = { success_feedback_sample_rate = 50 } } } }
+    sns_topics = { "sns-ldo-euw2-tst-alerts" = { role = { create = false }, delivery_status_logging = { sqs = { failure_feedback_role_arn = "arn:aws:iam::111122223333:role/logs", success_feedback_sample_rate = 50 } } } }
   }
 
   expect_failures = [var.sns_topics]

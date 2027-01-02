@@ -14,21 +14,29 @@
 
 # Complete example
 
+**Billed while it exists:**
+
+- The KMS key, [a dollar a month](https://aws.amazon.com/kms/pricing/) by the hour, and nothing while it waits 7 days to be deleted after a destroy.
+- What SNS logs of its deliveries, [by the GB](https://aws.amazon.com/cloudwatch/pricing/): one short event for each delivery.
+- [Messages](https://aws.amazon.com/sns/pricing/) and [queues](https://aws.amazon.com/sqs/pricing/), by the request. The first million a month of
+  the standard topic are free, and so are those of the queues.
+
 A standard topic that the EventBridge rules of this account can publish to, and a FIFO topic with content
 based deduplication, both under one KMS key of your own. A queue takes the AWS Health events of the
 first topic, as EventBridge wrote them, with a second queue for what could not be delivered. A FIFO queue
-takes everything from the other. The environment comes from the Terraform workspace
-(`terraform.workspace`), not a variable. Run it with `just e2e complete`, which applies the stack then
-always destroys it.
+takes everything from the other.
+
+The first topic logs every delivery to its queues. The module makes the role for that, and the log groups are
+made first, so that their events go after 30 days. Two roles publish with nothing but a policy of this module:
+one to the first topic, and one to both. Whoever applies the example can assume them.
 
 The key's policy and the queues' policies are made from the outputs of this module, and the key and the
 queues are given back in `kms_master_key_ids` and `subscriptions`. Inside `sns_topics` they would be a
 cycle to Terraform.
 
-The topics and the queues have no charge. The KMS key costs a dollar a month, billed pro rata by the
-hour, and stays pending deletion for 7 days after a destroy, which costs nothing. SQS asks for 60
-seconds between deleting a queue and making one with the same name, so a run straight after another
-takes that much longer.
+The environment comes from the Terraform workspace (`terraform.workspace`), not a variable. Run it with
+`just e2e complete`, which applies the stack then always destroys it. SQS asks for 60 seconds between deleting
+a queue and making one with the same name, so a run straight after another takes that much longer.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)
 
@@ -36,6 +44,14 @@ takes that much longer.
 ## Example configuration
 
 ```hcl
+data "aws_caller_identity" "current" {}
+
+# The role or user Terraform is running as, without the session's name: who may assume the two publisher
+# roles below.
+data "aws_iam_session_context" "current" {
+  arn = data.aws_caller_identity.current.arn
+}
+
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
@@ -47,6 +63,10 @@ locals {
   events_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-001"
   undelivered_queue = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-002"
   orders_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-003.fifo"
+
+  status_role           = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-status"
+  events_publisher_role = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-events-publisher"
+  every_publisher_role  = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-every-publisher"
 }
 
 module "tags" {
@@ -111,8 +131,23 @@ module "sqs_queue" {
   }
 }
 
+# The log groups for the delivery status of the first topic, by the names that SNS uses. SNS would make them
+# itself, and keep the events for ever.
+module "log_groups" {
+  source  = "libre-devops/cloudwatch-log-group/aws"
+  version = "~> 6.0"
+
+  region = local.region
+  tags   = module.tags.tags
+
+  log_groups = {
+    for name in module.sns_topic.delivery_status_log_group_names[local.events_topic] : name => { retention_in_days = 30 }
+  }
+}
+
 # Complete call: a topic that EventBridge publishes to, with a queue that takes some of its messages,
-# and a FIFO topic with a FIFO queue, both under a key of your own.
+# and a FIFO topic with a FIFO queue, both under a key of your own. The module makes the role that logs the
+# first topic's deliveries.
 module "sns_topic" {
   source = "../../"
 
@@ -124,6 +159,14 @@ module "sns_topic" {
     (local.events_topic) = {
       policy_statements = {
         EventBridge = { services = ["events.amazonaws.com"] }
+      }
+
+      # Every delivery to a queue that failed is logged, and here every one that succeeded too.
+      delivery_status_logging          = { sqs = { success_feedback_sample_rate = 100 } }
+      delivery_status_log_groups_exist = true
+      role = {
+        name = local.status_role
+        tags = { Component = "Delivery status" }
       }
 
       tags = { Component = "Events" }
@@ -164,6 +207,30 @@ module "sns_topic" {
     }
   }
 }
+
+# Who publishes. Each role holds one of the module's policies for publishers and nothing else, and whoever
+# runs this apply may assume it. The self-test does, to show that each policy is enough and lets through
+# nothing else.
+module "publisher_roles" {
+  source  = "libre-devops/iam-role/aws"
+  version = "~> 6.0"
+
+  tags = module.tags.tags
+
+  roles = {
+    (local.events_publisher_role) = {
+      description     = "Publishes to ${local.events_topic}, and to no other topic."
+      trust           = { aws_principals = [data.aws_iam_session_context.current.issuer_arn] }
+      inline_policies = { publish = { json = module.sns_topic.publish_policy_json_by_topic[local.events_topic] } }
+    }
+
+    (local.every_publisher_role) = {
+      description     = "Publishes to ${local.events_topic} and ${local.orders_topic}."
+      trust           = { aws_principals = [data.aws_iam_session_context.current.issuer_arn] }
+      inline_policies = { publish = { json = module.sns_topic.publish_policy_json } }
+    }
+  }
+}
 ```
 
 ## Requirements
@@ -175,20 +242,27 @@ module "sns_topic" {
 
 ## Providers
 
-No providers.
+| Name | Version |
+| ---- | ------- |
+| <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.67.0, < 7.0.0 |
 
 ## Modules
 
 | Name | Source | Version |
 | ---- | ------ | ------- |
 | <a name="module_kms"></a> [kms](#module\_kms) | libre-devops/kms-key/aws | ~> 6.0 |
+| <a name="module_log_groups"></a> [log\_groups](#module\_log\_groups) | libre-devops/cloudwatch-log-group/aws | ~> 6.0 |
+| <a name="module_publisher_roles"></a> [publisher\_roles](#module\_publisher\_roles) | libre-devops/iam-role/aws | ~> 6.0 |
 | <a name="module_sns_topic"></a> [sns\_topic](#module\_sns\_topic) | ../../ | n/a |
 | <a name="module_sqs_queue"></a> [sqs\_queue](#module\_sqs\_queue) | libre-devops/sqs-queue/aws | ~> 6.1 |
 | <a name="module_tags"></a> [tags](#module\_tags) | libre-devops/tags/aws | ~> 6.0 |
 
 ## Resources
 
-No resources.
+| Name | Type |
+| ---- | ---- |
+| [aws_caller_identity.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
+| [aws_iam_session_context.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_session_context) | data source |
 
 ## Inputs
 
@@ -204,6 +278,8 @@ No resources.
 
 | Name | Description |
 | ---- | ----------- |
-| <a name="output_names"></a> [names](#output\_names) | Map of topic name to the name in AWS. |
-| <a name="output_queue_names"></a> [queue\_names](#output\_queue\_names) | Map of queue name to the name in AWS. |
+| <a name="output_names"></a> [names](#output\_names) | Map of what each topic is for to its name in AWS. |
+| <a name="output_publisher_role_names"></a> [publisher\_role\_names](#output\_publisher\_role\_names) | Map of what each publisher role may publish to, one topic or every topic, to its name. |
+| <a name="output_queue_names"></a> [queue\_names](#output\_queue\_names) | Map of what each queue takes to its name in AWS. |
+| <a name="output_role_names"></a> [role\_names](#output\_role\_names) | Map of topic name to the name of the role that the module made. |
 <!-- END_TF_DOCS -->

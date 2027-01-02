@@ -8,6 +8,14 @@
 # entry that no longer matches a gap fails the check too.
 
 exclusions:
+  - path: aws_iam_role.name_prefix
+    reason: >-
+      The role is named after the topic, or by role.name, so name is always given in full. name_prefix
+      cannot be set together with name.
+  - path: aws_iam_role_policy.name_prefix
+    reason: >-
+      The key of role.policies is the policy's name, so name is always given in full. name_prefix
+      cannot be set together with name.
   - path: aws_sns_topic.name_prefix
     reason: >-
       The map key is the topic's name in this module, so name is always given in full. name_prefix

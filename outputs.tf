@@ -7,6 +7,11 @@ output "arns" {
   depends_on  = [aws_sns_topic.this, aws_sns_topic_policy.this]
 }
 
+output "delivery_status_log_group_names" {
+  description = "Map of topic name to the names of the two log groups that SNS logs its delivery status to, for the topics with delivery_status_logging: the topic's own, and the one for what failed. Written from names, so libre-devops/cloudwatch-log-group/aws can make them first, with a retention. Then set delivery_status_log_groups_exist = true on the topic. The names have the account id in them."
+  value       = local.log_group_names
+}
+
 output "ids" {
   description = "Map of topic name to id, which for a topic is its ARN as AWS returned it."
   value       = { for name, t in aws_sns_topic.this : name => t.id }
@@ -27,9 +32,29 @@ output "policies" {
   value       = { for name, p in aws_sns_topic_policy.this : name => p.policy }
 }
 
+output "publish_policy_json" {
+  description = "IAM policy, as JSON, that lets its holder publish to every topic of this module and encrypt with their customer keys through SNS. It does not subscribe, and it changes nothing. Null without topics."
+  value       = length(var.sns_topics) == 0 ? null : local.publish_policies["*"]
+}
+
+output "publish_policy_json_by_topic" {
+  description = "Map of topic name to an IAM policy, as JSON, that lets its holder publish to that topic only."
+  value       = { for name in keys(var.sns_topics) : name => local.publish_policies[name] }
+}
+
 output "queue_policy_statements" {
   description = "Map of topic name to what a subscribed queue, or the dead-letter queue of a subscription, needs in its policy, as senders of libre-devops/sqs-queue/aws takes it. Merge it with senders of your own. Written from names, so the queue can be made in the same apply and given in subscriptions."
   value       = local.queue_policy_statements
+}
+
+output "role_arns" {
+  description = "Map of topic name to the ARN of the role that the module made for its delivery status, for the topics that have one. Roles of your own are not in it, because a topic can have two for each protocol."
+  value       = { for name in keys(local.roles) : name => aws_iam_role.this[name].arn }
+}
+
+output "role_names" {
+  description = "Map of topic name to the name of the role that the module made for its delivery status, for the topics that have one."
+  value       = { for name in keys(local.roles) : name => aws_iam_role.this[name].name }
 }
 
 output "sns_topics" {
@@ -40,6 +65,11 @@ output "sns_topics" {
       subscription_arns = { for s in values(local.subscriptions) : s.label => aws_sns_topic_subscription.this["${name}/${s.label}"].arn if s.topic == name }
     })
   }
+}
+
+output "subscribe_policy_json_by_topic" {
+  description = "Map of topic name to an IAM policy, as JSON, that lets its holder subscribe an endpoint to that topic only. Whoever subscribes from another account needs it in that account, and a statement with sns:Subscribe in the topic's policy_statements."
+  value       = local.subscribe_policies
 }
 
 output "subscription_arns" {

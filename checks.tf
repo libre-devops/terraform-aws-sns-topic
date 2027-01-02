@@ -57,3 +57,12 @@ check "email_subscriptions_wait_for_a_person" {
     error_message = "These email subscriptions deliver nothing until the person opens the message from AWS and confirms: ${join(", ", [for key, s in local.subscriptions : key if startswith(s.protocol, "email")])}. A destroy removes a subscription that was not confirmed from the state only, and AWS deletes it after 48 hours."
   }
 }
+
+# SNS makes the log groups of its delivery status when they are not there, and CloudWatch keeps them for
+# ever. Whether a role of your own may make one is not known here.
+check "delivery_status_logs_expire" {
+  assert {
+    condition     = alltrue([for t in values(var.sns_topics) : !t.role.create || length(t.delivery_status_logging) == 0 || t.delivery_status_log_groups_exist])
+    error_message = "SNS makes the log groups for the delivery status of these topics by itself, with no retention, so their events are kept and charged for ever: ${join(", ", [for name, t in var.sns_topics : name if t.role.create && length(t.delivery_status_logging) > 0 && !t.delivery_status_log_groups_exist])}. Make the groups in delivery_status_log_group_names with libre-devops/cloudwatch-log-group/aws, and set delivery_status_log_groups_exist = true."
+  }
+}

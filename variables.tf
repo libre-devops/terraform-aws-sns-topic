@@ -89,9 +89,19 @@ variable "sns_topics" {
     MessageGroup) and archive_policy (JSON) are for a FIFO topic. data_protection_policy is the JSON
     of a message data protection policy, which AWS closed to new customers.
 
-    delivery_status_logging is keyed by application, firehose, http, lambda or sqs. Each takes the
-    role that writes successes to CloudWatch Logs, the percentage of them to log (0 to 100) and the
-    role that writes failures.
+    DELIVERY STATUS: delivery_status_logging is keyed by application, firehose, http, lambda or sqs, the
+    endpoints whose deliveries to log in CloudWatch Logs. { sqs = {} } logs every delivery to a queue that
+    failed. success_feedback_sample_rate (0) is the percentage of those that succeeded to log too.
+    SNS chooses the names of the log groups. It makes them itself when they are not there, and then they
+    are kept for ever. So make them first, from delivery_status_log_group_names, and set
+    delivery_status_log_groups_exist = true (false), which takes the permission to make them off the role.
+
+    ROLE: a topic with delivery_status_logging gets a role that writes to its log groups, and no other topic
+    gets one. role changes it: name (the topic's name, which a role takes up to 64 characters of), path,
+    description, permissions_boundary, max_session_duration, force_detach_policies, tags, and what it may do
+    besides writing to the log groups, as policy_arns, policies (JSON, keyed by policy name) and
+    policy_statements (keyed by Sid). With role = { create = false } the module makes none, and each protocol
+    takes yours in success_feedback_role_arn, failure_feedback_role_arn or both.
 
     tags are added to the module's tags.
   EOT
@@ -144,6 +154,32 @@ variable "sns_topics" {
       success_feedback_sample_rate = optional(number)
       failure_feedback_role_arn    = optional(string)
     })), {})
+    delivery_status_log_groups_exist = optional(bool, false)
+
+    role = optional(object({
+      create                = optional(bool, true)
+      name                  = optional(string)
+      path                  = optional(string, "/")
+      description           = optional(string)
+      permissions_boundary  = optional(string)
+      max_session_duration  = optional(number, 3600)
+      force_detach_policies = optional(bool, true)
+      policy_arns           = optional(list(string), [])
+      policies              = optional(map(string), {})
+      policy_statements = optional(map(object({
+        effect        = optional(string, "Allow")
+        actions       = optional(list(string))
+        not_actions   = optional(list(string))
+        resources     = optional(list(string))
+        not_resources = optional(list(string))
+        conditions = optional(list(object({
+          test     = string
+          variable = string
+          values   = list(string)
+        })), [])
+      })), {})
+      tags = optional(map(string), {})
+    }), {})
 
     tags = optional(map(string), {})
   }))
@@ -221,12 +257,22 @@ variable "sns_topics" {
   }
 
   validation {
+    condition     = alltrue([for t in values(var.sns_topics) : !(t.role.create && anytrue([for l in values(t.delivery_status_logging) : can(length(["${l.success_feedback_role_arn}/"])) || can(length(["${l.failure_feedback_role_arn}/"]))]))])
+    error_message = "Topic ${join(", ", [for name, t in var.sns_topics : name if t.role.create && anytrue([for l in values(t.delivery_status_logging) : can(length(["${l.success_feedback_role_arn}/"])) || can(length(["${l.failure_feedback_role_arn}/"]))])])} has roles in delivery_status_logging, and the module also makes its role. Add role = { create = false } to the topic to keep your own roles, or take their ARNs out."
+  }
+
+  validation {
+    condition     = alltrue([for t in values(var.sns_topics) : t.role.create || !anytrue([for l in values(t.delivery_status_logging) : !(can(length(["${l.success_feedback_role_arn}/"])) || can(length(["${l.failure_feedback_role_arn}/"])))])])
+    error_message = "Topic ${join(", ", [for name, t in var.sns_topics : name if !t.role.create && anytrue([for l in values(t.delivery_status_logging) : !(can(length(["${l.success_feedback_role_arn}/"])) || can(length(["${l.failure_feedback_role_arn}/"])))])])} has role = { create = false } and a protocol in delivery_status_logging with no role. Give success_feedback_role_arn, failure_feedback_role_arn or both for each protocol, or take create = false out."
+  }
+
+  validation {
     condition = alltrue(flatten([
       for t in values(var.sns_topics) : [
-        for l in values(t.delivery_status_logging) : l.success_feedback_sample_rate == null ? true : l.success_feedback_role_arn != null && l.success_feedback_sample_rate >= 0 && l.success_feedback_sample_rate <= 100
+        for l in values(t.delivery_status_logging) : l.success_feedback_sample_rate == null ? true : l.success_feedback_sample_rate >= 0 && l.success_feedback_sample_rate <= 100 && (l.success_feedback_sample_rate == 0 || t.role.create || can(length(["${l.success_feedback_role_arn}/"])))
       ]
     ]))
-    error_message = "success_feedback_sample_rate is a percentage from 0 to 100, and needs success_feedback_role_arn beside it."
+    error_message = "success_feedback_sample_rate is a percentage from 0 to 100, and with role = { create = false } anything over 0 needs success_feedback_role_arn beside it."
   }
 
   validation {
@@ -350,6 +396,90 @@ variable "sns_topics" {
       ])
     ])
     error_message = "Two statements of a topic policy have the same Sid. The module writes DenyInsecureTransport (with enforce_tls), the label of each of policy_statements, and <label>Principals for one with both services and aws_principals: rename the label, or the statement in policy."
+  }
+
+  validation {
+    condition = alltrue([
+      for t in values(var.sns_topics) : (length(t.delivery_status_logging) > 0 && t.role.create) || (
+        !can(length(["${t.role.name}/"])) && !can(length(["${t.role.description}/"])) && !can(length(["${t.role.permissions_boundary}/"])) &&
+        t.role.path == "/" && t.role.max_session_duration == 3600 && t.role.force_detach_policies &&
+        length(t.role.policy_arns) + length(t.role.policies) + length(t.role.policy_statements) + length(t.role.tags) == 0
+      )
+    ])
+    error_message = "The settings of role are for the role that the module makes, which it does for a topic that has delivery_status_logging and role.create = true. Take them out for a topic without it, and put them on your own role with role.create = false."
+  }
+
+  validation {
+    condition     = alltrue([for name, t in var.sns_topics : length(t.delivery_status_logging) > 0 && t.role.create ? can(regex("^[\\w+=,.@-]{1,64}$", t.role.name != null ? t.role.name : name)) : true])
+    error_message = "A role takes the topic's name unless role.name is set, and the name of a role is 1 to 64 letters, digits and the characters + = , . @ _ and -."
+  }
+
+  # IAM takes Main and main for the same name.
+  validation {
+    condition = (
+      length(distinct([for name, t in var.sns_topics : lower(t.role.name != null ? t.role.name : name) if t.role.create && length(t.delivery_status_logging) > 0])) ==
+      length([for t in values(var.sns_topics) : t if t.role.create && length(t.delivery_status_logging) > 0])
+    )
+    error_message = "Two topics would make a role of the same name. IAM does not tell capitals from small letters, so give one of them another role.name."
+  }
+
+  validation {
+    condition     = alltrue([for t in values(var.sns_topics) : can(regex("^/([!-~]+/)?$", t.role.path)) && length(t.role.path) <= 512])
+    error_message = "role.path must begin and end with a forward slash, have no spaces, and be 512 characters or fewer: /, or /service/network/."
+  }
+
+  validation {
+    condition     = alltrue([for t in values(var.sns_topics) : t.role.max_session_duration >= 3600 && t.role.max_session_duration <= 43200 && floor(t.role.max_session_duration) == t.role.max_session_duration])
+    error_message = "role.max_session_duration must be a whole number of seconds from 3600 (1 hour) to 43200 (12 hours)."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for t in values(var.sns_topics) : [for arn in concat(t.role.policy_arns, t.role.permissions_boundary == null ? [] : [t.role.permissions_boundary]) : can(regex("^arn:aws[a-z-]*:iam::(aws|[0-9]{12}):policy/.+$", arn))]]))
+    error_message = "role.policy_arns and role.permissions_boundary take the ARNs of managed policies: arn:aws:iam::aws:policy/<name>, or arn:aws:iam::<account id>:policy/<name>."
+  }
+
+  validation {
+    condition     = alltrue([for t in values(var.sns_topics) : length(distinct(t.role.policy_arns)) == length(t.role.policy_arns)])
+    error_message = "role.policy_arns has the same ARN twice for one topic."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for t in values(var.sns_topics) : [for name in keys(t.role.policies) : can(regex("^[\\w+=,.@-]{1,128}$", name)) && !contains(["delivery-status", "policy-statements"], name)]]))
+    error_message = "Each key of role.policies is the name of an inline policy: 1 to 128 letters, digits and the characters + = , . @ _ and -. delivery-status and policy-statements are the names of the module's own."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for t in values(var.sns_topics) : [for json in values(t.role.policies) : can(jsondecode(json).Statement)]]))
+    error_message = "Each of role.policies must be a JSON policy document with a Statement: an output of another module, jsonencode, or the json of an aws_iam_policy_document."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for t in values(var.sns_topics) : [for sid, s in t.role.policy_statements : can(regex("^[0-9A-Za-z]+$", sid)) && contains(["Allow", "Deny"], s.effect)]]))
+    error_message = "Each of role.policy_statements is keyed by its Sid, letters and digits only, and its effect is Allow or Deny."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for t in values(var.sns_topics) : [
+        for s in values(t.role.policy_statements) : [
+          (length(coalesce(s.actions, [])) > 0) != (length(coalesce(s.not_actions, [])) > 0),
+          (length(coalesce(s.resources, [])) > 0) != (length(coalesce(s.not_resources, [])) > 0),
+        ]
+      ]
+    ]))
+    error_message = "Each of role.policy_statements needs exactly one of actions and not_actions, and exactly one of resources and not_resources."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for t in values(var.sns_topics) : [
+        for s in values(t.role.policy_statements) : concat(
+          [for c in s.conditions : c.test != "" && c.variable != "" && length(c.values) > 0],
+          [length(distinct([for c in s.conditions : lower("${c.test} ${c.variable}")])) == length(s.conditions)]
+        )
+      ]
+    ]))
+    error_message = "Each condition of role.policy_statements needs a test, a variable and at least one value, and a statement takes a test and variable once: give all the values in one condition."
   }
 }
 
@@ -485,7 +615,7 @@ variable "subscriptions" {
 }
 
 variable "tags" {
-  description = "Tags to apply to the topics."
+  description = "Tags to apply to the topics and to the roles the module makes."
   type        = map(string)
   default     = {}
   nullable    = false

@@ -1,7 +1,7 @@
 # SNS topics keyed by name, with their policy and subscriptions, and with secure defaults: TLS only,
-# signed with SHA256, and open to nobody outside the account. Each topic names its KMS key. The module
-# also writes what a topic needs from others, as outputs: the statements of a subscribed queue and of
-# a KMS key.
+# signed with SHA256, and open to nobody outside the account. Each topic names its KMS key. The role that
+# logs delivery status is made here unless one is brought. What others need is an output: the statements of
+# a subscribed queue and of a KMS key, and the policies of whoever publishes and subscribes.
 
 # The partition and the Region are in the provider already. The account id is asked of AWS.
 data "aws_partition" "current" {}
@@ -188,6 +188,19 @@ locals {
       flatten([for s in try(flatten([jsondecode(t.policy).Statement]), []) : s.Principal.Service if can(s.Principal.Service) && try(s.Effect, "") == "Allow"])
     ))
   }
+
+  # The roles of each protocol that has its deliveries logged: the one that the module makes writes both
+  # successes and failures, and brought ones are each for what they were given for. With the module's role no
+  # rate is 0, which is what AWS answers then.
+  feedback = {
+    for name, t in var.sns_topics : name => {
+      for protocol, l in t.delivery_status_logging : protocol => {
+        success_role_arn = contains(keys(local.roles), name) ? aws_iam_role.this[name].arn : l.success_feedback_role_arn
+        failure_role_arn = contains(keys(local.roles), name) ? aws_iam_role.this[name].arn : l.failure_feedback_role_arn
+        sample_rate      = contains(keys(local.roles), name) ? coalesce(l.success_feedback_sample_rate, 0) : l.success_feedback_sample_rate
+      }
+    }
+  }
 }
 
 # policy is left out: aws_sns_topic_policy sets it. So is name_prefix, because the map key is the name.
@@ -211,25 +224,28 @@ resource "aws_sns_topic" "this" {
 
   kms_master_key_id = lookup(var.kms_master_key_ids, each.key, each.value.kms_master_key_id)
 
-  application_success_feedback_role_arn    = try(each.value.delivery_status_logging["application"].success_feedback_role_arn, null)
-  application_success_feedback_sample_rate = try(each.value.delivery_status_logging["application"].success_feedback_sample_rate, null)
-  application_failure_feedback_role_arn    = try(each.value.delivery_status_logging["application"].failure_feedback_role_arn, null)
+  application_success_feedback_role_arn    = try(local.feedback[each.key]["application"].success_role_arn, null)
+  application_success_feedback_sample_rate = try(local.feedback[each.key]["application"].sample_rate, null)
+  application_failure_feedback_role_arn    = try(local.feedback[each.key]["application"].failure_role_arn, null)
 
-  firehose_success_feedback_role_arn    = try(each.value.delivery_status_logging["firehose"].success_feedback_role_arn, null)
-  firehose_success_feedback_sample_rate = try(each.value.delivery_status_logging["firehose"].success_feedback_sample_rate, null)
-  firehose_failure_feedback_role_arn    = try(each.value.delivery_status_logging["firehose"].failure_feedback_role_arn, null)
+  firehose_success_feedback_role_arn    = try(local.feedback[each.key]["firehose"].success_role_arn, null)
+  firehose_success_feedback_sample_rate = try(local.feedback[each.key]["firehose"].sample_rate, null)
+  firehose_failure_feedback_role_arn    = try(local.feedback[each.key]["firehose"].failure_role_arn, null)
 
-  http_success_feedback_role_arn    = try(each.value.delivery_status_logging["http"].success_feedback_role_arn, null)
-  http_success_feedback_sample_rate = try(each.value.delivery_status_logging["http"].success_feedback_sample_rate, null)
-  http_failure_feedback_role_arn    = try(each.value.delivery_status_logging["http"].failure_feedback_role_arn, null)
+  http_success_feedback_role_arn    = try(local.feedback[each.key]["http"].success_role_arn, null)
+  http_success_feedback_sample_rate = try(local.feedback[each.key]["http"].sample_rate, null)
+  http_failure_feedback_role_arn    = try(local.feedback[each.key]["http"].failure_role_arn, null)
 
-  lambda_success_feedback_role_arn    = try(each.value.delivery_status_logging["lambda"].success_feedback_role_arn, null)
-  lambda_success_feedback_sample_rate = try(each.value.delivery_status_logging["lambda"].success_feedback_sample_rate, null)
-  lambda_failure_feedback_role_arn    = try(each.value.delivery_status_logging["lambda"].failure_feedback_role_arn, null)
+  lambda_success_feedback_role_arn    = try(local.feedback[each.key]["lambda"].success_role_arn, null)
+  lambda_success_feedback_sample_rate = try(local.feedback[each.key]["lambda"].sample_rate, null)
+  lambda_failure_feedback_role_arn    = try(local.feedback[each.key]["lambda"].failure_role_arn, null)
 
-  sqs_success_feedback_role_arn    = try(each.value.delivery_status_logging["sqs"].success_feedback_role_arn, null)
-  sqs_success_feedback_sample_rate = try(each.value.delivery_status_logging["sqs"].success_feedback_sample_rate, null)
-  sqs_failure_feedback_role_arn    = try(each.value.delivery_status_logging["sqs"].failure_feedback_role_arn, null)
+  sqs_success_feedback_role_arn    = try(local.feedback[each.key]["sqs"].success_role_arn, null)
+  sqs_success_feedback_sample_rate = try(local.feedback[each.key]["sqs"].sample_rate, null)
+  sqs_failure_feedback_role_arn    = try(local.feedback[each.key]["sqs"].failure_role_arn, null)
+
+  # The role has its policies before the topic has the role.
+  depends_on = [aws_iam_role_policy.this, aws_iam_role_policy_attachment.this]
 }
 
 # Every topic has one, so that a policy whose text is not known at plan never decides what is made.
@@ -269,4 +285,224 @@ resource "aws_sns_topic_subscription" "this" {
 
   confirmation_timeout_in_minutes = each.value.confirmation_timeout_in_minutes
   endpoint_auto_confirms          = each.value.endpoint_auto_confirms
+}
+
+# --- The role that logs delivery status -------------------------------------------------------------
+
+# Nothing here may use aws_sns_topic.this, kms_master_key_ids or subscriptions. The log groups are made from
+# names, and the topic waits for the role.
+locals {
+  # The name of every inline policy that the module writes itself: what logging needs, and
+  # policy_statements.
+  delivery_policy_name   = "delivery-status"
+  statements_policy_name = "policy-statements"
+
+  # Whether a role is made follows from two things that the caller writes, and never from an ARN.
+  roles = { for name, t in var.sns_topics : name => t.role if t.role.create && length(t.delivery_status_logging) > 0 }
+
+  # SNS chooses the names of the log groups: one for the topic, and one below it for what failed.
+  # https://docs.aws.amazon.com/sns/latest/dg/topics-attrib-prereq.html
+  log_group_names = {
+    for name, t in var.sns_topics : name => [
+      for suffix in ["", "/Failure"] : "sns/${local.region}/${local.account_id}/${local.topic_names[name]}${suffix}"
+    ] if length(t.delivery_status_logging) > 0
+  }
+
+  # The log groups of a topic by ARN: its own, and everything below its name. A topic's name has no slash
+  # in it, so neither is another topic's.
+  log_group_arns = {
+    for name, names in local.log_group_names : name => "arn:${local.partition}:logs:${local.region}:${local.account_id}:log-group:${names[0]}"
+  }
+
+  # No condition on the source: the page of this role shows none, and a role can be given only to a service
+  # in the role's own account.
+  # https://docs.aws.amazon.com/sns/latest/dg/topics-attrib-prereq.html
+  # https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "Sns"
+      Effect    = "Allow"
+      Action    = ["sts:AssumeRole"]
+      Principal = { Service = ["sns.amazonaws.com"] }
+    }]
+  })
+
+  delivery_policies = {
+    for name in keys(local.roles) : name => jsonencode({
+      Version = "2012-10-17"
+      Statement = concat(
+        [{
+          Sid      = "WriteDeliveryStatus"
+          Effect   = "Allow"
+          Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+          Resource = ["${local.log_group_arns[name]}:*", "${local.log_group_arns[name]}/*"]
+        }],
+        # Left out when the groups are there already, so that one that was deleted does not come back
+        # outside Terraform, with no retention.
+        [
+          for arn in var.sns_topics[name].delivery_status_log_groups_exist ? [] : [local.log_group_arns[name]] : {
+            Sid      = "MakeLogGroups"
+            Effect   = "Allow"
+            Action   = ["logs:CreateLogGroup"]
+            Resource = [arn, "${arn}:*", "${arn}/*"]
+          }
+        ]
+      )
+    })
+  }
+
+  # policy_statements as one policy. Conditions with the same test share its block, which is how IAM
+  # has them.
+  statements_policies = {
+    for name, role in local.roles : name => jsonencode({
+      Version = "2012-10-17"
+      Statement = [
+        for sid, s in role.policy_statements : merge(
+          { Sid = sid, Effect = s.effect },
+          { for key, values in { Action = s.actions, NotAction = s.not_actions, Resource = s.resources, NotResource = s.not_resources } : key => values if values != null },
+          {
+            for conditions in [s.conditions] : "Condition" => {
+              for test in distinct([for c in conditions : c.test]) : test => { for c in conditions : c.variable => c.values if c.test == test }
+            } if length(conditions) > 0
+          }
+        )
+      ]
+    }) if length(role.policy_statements) > 0
+  }
+
+  # What goes on the roles, keyed "<topic>/<policy>".
+  inline_policies = merge([
+    for name, role in local.roles : {
+      for policy_name, json in merge(
+        { (local.delivery_policy_name) = local.delivery_policies[name] },
+        { for json in [lookup(local.statements_policies, name, null)] : local.statements_policy_name => json if contains(keys(local.statements_policies), name) },
+        role.policies
+      ) : "${name}/${policy_name}" => { topic = name, name = policy_name, json = json }
+    }
+  ]...)
+
+  # Keyed by place in the list, because the ARN of a policy made in the same apply is not known at plan.
+  managed_policies = merge([
+    for name, role in local.roles : { for i, arn in role.policy_arns : "${name}/${i}" => { topic = name, arn = arn } }
+  ]...)
+}
+
+# inline_policy and managed_policy_arns are left out: the two resources below hold a role's policies.
+resource "aws_iam_role" "this" {
+  for_each = local.roles
+
+  name                  = each.value.name != null ? each.value.name : each.key
+  path                  = each.value.path
+  description           = each.value.description != null ? each.value.description : "Logs the delivery status of the topic ${each.key}."
+  assume_role_policy    = local.assume_role_policy
+  max_session_duration  = each.value.max_session_duration
+  permissions_boundary  = each.value.permissions_boundary
+  force_detach_policies = each.value.force_detach_policies
+
+  tags = merge(var.tags, each.value.tags)
+
+  # The topic keeps its old role until it has the new one.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_iam_role_policy" "this" {
+  for_each = local.inline_policies
+
+  role   = aws_iam_role.this[each.value.topic].id
+  name   = each.value.name
+  policy = each.value.json
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "this" {
+  for_each = local.managed_policies
+
+  role       = aws_iam_role.this[each.value.topic].id
+  policy_arn = each.value.arn
+}
+
+# --- What whoever publishes and subscribes needs -----------------------------------------------------
+
+locals {
+  # The key of each topic in a list, which is empty without one of your own. Whoever publishes needs
+  # nothing for the AWS managed key.
+  topic_keys = {
+    for name, t in var.sns_topics : name => [
+      for key in [lookup(var.kms_master_key_ids, name, t.kms_master_key_id)] : key if key != "" && !endswith(key, "alias/aws/sns")
+    ]
+  }
+
+  # An IAM policy names a key by its ARN, never by its id, and a key behind an alias by a condition.
+  # https://docs.aws.amazon.com/kms/latest/developerguide/alias-authorization.html
+  key_arns = {
+    for name, keys in local.topic_keys : name => [
+      for key in keys : startswith(key, "arn:") ? key : "arn:${local.partition}:kms:${local.region}:${local.account_id}:key/${key}" if !can(regex("(^|:)alias/", key))
+    ]
+  }
+  key_aliases = {
+    for name, keys in local.topic_keys : name => [
+      for key in keys : {
+        name = regex("alias/.+$", key)
+        keys = startswith(key, "arn:") ? "${split("alias/", key)[0]}key/*" : "arn:${local.partition}:kms:${local.region}:${local.account_id}:key/*"
+      } if can(regex("(^|:)alias/", key))
+    ]
+  }
+
+  # One policy for each topic, and "*" for all of them. No topic can have that name.
+  policy_topics = merge({ for name in keys(var.sns_topics) : name => [name] }, { "*" = keys(var.sns_topics) })
+
+  # Publishing uses the key as whoever publishes, through SNS.
+  # https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html
+  publish_policies = {
+    for policy, names in local.policy_topics : policy => jsonencode({
+      Version = "2012-10-17"
+      Statement = concat(
+        [{
+          Sid      = "PublishMessages"
+          Effect   = "Allow"
+          Action   = ["sns:Publish"]
+          Resource = [for name in names : local.topic_arns[name]]
+        }],
+        [
+          for arns in [distinct(flatten([for name in names : local.key_arns[name]]))] : {
+            Sid       = "EncryptMessages"
+            Effect    = "Allow"
+            Action    = ["kms:Decrypt", "kms:GenerateDataKey*"]
+            Resource  = arns
+            Condition = { StringEquals = { "kms:ViaService" = "sns.${local.region}.amazonaws.com" } }
+          } if length(arns) > 0
+        ],
+        [
+          for aliases in [flatten([for name in names : local.key_aliases[name]])] : {
+            Sid      = "EncryptMessagesByAlias"
+            Effect   = "Allow"
+            Action   = ["kms:Decrypt", "kms:GenerateDataKey*"]
+            Resource = distinct(aliases[*].keys)
+            Condition = {
+              StringEquals               = { "kms:ViaService" = "sns.${local.region}.amazonaws.com" }
+              "ForAnyValue:StringEquals" = { "kms:ResourceAliases" = distinct(aliases[*].name) }
+            }
+          } if length(aliases) > 0
+        ]
+      )
+    })
+  }
+
+  subscribe_policies = {
+    for name in keys(var.sns_topics) : name => jsonencode({
+      Version = "2012-10-17"
+      Statement = [{
+        Sid      = "Subscribe"
+        Effect   = "Allow"
+        Action   = ["sns:Subscribe"]
+        Resource = [local.topic_arns[name]]
+      }]
+    })
+  }
 }

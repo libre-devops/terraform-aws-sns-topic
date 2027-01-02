@@ -1,3 +1,11 @@
+data "aws_caller_identity" "current" {}
+
+# The role or user Terraform is running as, without the session's name: who may assume the two publisher
+# roles below.
+data "aws_iam_session_context" "current" {
+  arn = data.aws_caller_identity.current.arn
+}
+
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
@@ -9,6 +17,10 @@ locals {
   events_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-001"
   undelivered_queue = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-002"
   orders_queue      = "sqs-${var.short}-${var.loc}-${terraform.workspace}-sns-003.fifo"
+
+  status_role           = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-status"
+  events_publisher_role = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-events-publisher"
+  every_publisher_role  = "role-${var.short}-${var.loc}-${terraform.workspace}-sns-every-publisher"
 }
 
 module "tags" {
@@ -73,8 +85,23 @@ module "sqs_queue" {
   }
 }
 
+# The log groups for the delivery status of the first topic, by the names that SNS uses. SNS would make them
+# itself, and keep the events for ever.
+module "log_groups" {
+  source  = "libre-devops/cloudwatch-log-group/aws"
+  version = "~> 6.0"
+
+  region = local.region
+  tags   = module.tags.tags
+
+  log_groups = {
+    for name in module.sns_topic.delivery_status_log_group_names[local.events_topic] : name => { retention_in_days = 30 }
+  }
+}
+
 # Complete call: a topic that EventBridge publishes to, with a queue that takes some of its messages,
-# and a FIFO topic with a FIFO queue, both under a key of your own.
+# and a FIFO topic with a FIFO queue, both under a key of your own. The module makes the role that logs the
+# first topic's deliveries.
 module "sns_topic" {
   source = "../../"
 
@@ -86,6 +113,14 @@ module "sns_topic" {
     (local.events_topic) = {
       policy_statements = {
         EventBridge = { services = ["events.amazonaws.com"] }
+      }
+
+      # Every delivery to a queue that failed is logged, and here every one that succeeded too.
+      delivery_status_logging          = { sqs = { success_feedback_sample_rate = 100 } }
+      delivery_status_log_groups_exist = true
+      role = {
+        name = local.status_role
+        tags = { Component = "Delivery status" }
       }
 
       tags = { Component = "Events" }
@@ -123,6 +158,30 @@ module "sns_topic" {
         endpoint             = module.sqs_queue.arns[local.orders_queue]
         raw_message_delivery = true
       }
+    }
+  }
+}
+
+# Who publishes. Each role holds one of the module's policies for publishers and nothing else, and whoever
+# runs this apply may assume it. The self-test does, to show that each policy is enough and lets through
+# nothing else.
+module "publisher_roles" {
+  source  = "libre-devops/iam-role/aws"
+  version = "~> 6.0"
+
+  tags = module.tags.tags
+
+  roles = {
+    (local.events_publisher_role) = {
+      description     = "Publishes to ${local.events_topic}, and to no other topic."
+      trust           = { aws_principals = [data.aws_iam_session_context.current.issuer_arn] }
+      inline_policies = { publish = { json = module.sns_topic.publish_policy_json_by_topic[local.events_topic] } }
+    }
+
+    (local.every_publisher_role) = {
+      description     = "Publishes to ${local.events_topic} and ${local.orders_topic}."
+      trust           = { aws_principals = [data.aws_iam_session_context.current.issuer_arn] }
+      inline_policies = { publish = { json = module.sns_topic.publish_policy_json } }
     }
   }
 }
