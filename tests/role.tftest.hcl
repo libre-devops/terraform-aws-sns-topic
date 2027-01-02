@@ -105,8 +105,12 @@ run "role_by_default" {
       Effect    = "Allow"
       Action    = ["sts:AssumeRole"]
       Principal = { Service = ["sns.amazonaws.com"] }
+      Condition = {
+        ArnLike      = { "aws:SourceArn" = "arn:aws:sns:eu-west-2:111122223333:sns-ldo-tst" }
+        StringEquals = { "aws:SourceAccount" = "111122223333" }
+      }
     }] })
-    error_message = "SNS, and no other service, should be able to assume the role."
+    error_message = "SNS, and no other service, should be able to assume the role, for this topic in this account only."
   }
 
   assert {

@@ -198,8 +198,9 @@ expect_status_role "complete" "$events_topic" "$status_role"
 inline="$(aws iam list-role-policies --role-name "$status_role" --query 'PolicyNames' --output json | jq -r 'sort | join(",")')"
 attached="$(aws iam list-attached-role-policies --role-name "$status_role" --query 'AttachedPolicies[].PolicyName' --output json | jq -r 'sort | join(",")')"
 trusted="$(aws iam get-role --role-name "$status_role" --query 'Role.AssumeRolePolicyDocument' --output json | jq -r '[.Statement[].Principal | .[]] | flatten | join(",")')"
-if [[ "$inline" == delivery-status && -z "$attached" && "$trusted" == sns.amazonaws.com ]]; then
-  proved "complete: the role that the module made has the policy delivery-status and nothing else, and only SNS may assume it."
+source="$(aws iam get-role --role-name "$status_role" --query 'Role.AssumeRolePolicyDocument' --output json | jq -r '[.Statement[].Condition.ArnLike["aws:SourceArn"] // empty] | flatten | join(",")')"
+if [[ "$inline" == delivery-status && -z "$attached" && "$trusted" == sns.amazonaws.com && "$source" == *":$events_topic" ]]; then
+  proved "complete: the role that the module made has the policy delivery-status and nothing else, and only SNS may assume it, for $events_topic only."
 else
   wrong "complete: the role should have the policy delivery-status only and trust SNS only, and has ${inline:-none}, with ${attached:-nothing} attached, and trusts $(redact <<<"${trusted:-nobody}")"
 fi

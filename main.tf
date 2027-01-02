@@ -314,19 +314,25 @@ locals {
     for name, names in local.log_group_names : name => "arn:${local.partition}:logs:${local.region}:${local.account_id}:log-group:${names[0]}"
   }
 
-  # No condition on the source: the page of this role shows none, and a role can be given only to a service
-  # in the role's own account.
+  # SNS may assume the role for its own topic and no other. The page of this role shows no condition, and
+  # the self-test proves that SNS still logs with this one.
   # https://docs.aws.amazon.com/sns/latest/dg/topics-attrib-prereq.html
-  # https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid       = "Sns"
-      Effect    = "Allow"
-      Action    = ["sts:AssumeRole"]
-      Principal = { Service = ["sns.amazonaws.com"] }
-    }]
-  })
+  # https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html
+  assume_role_policies = {
+    for name in keys(local.roles) : name => jsonencode({
+      Version = "2012-10-17"
+      Statement = [{
+        Sid       = "Sns"
+        Effect    = "Allow"
+        Action    = ["sts:AssumeRole"]
+        Principal = { Service = ["sns.amazonaws.com"] }
+        Condition = {
+          ArnLike      = { "aws:SourceArn" = local.topic_arns[name] }
+          StringEquals = { "aws:SourceAccount" = local.account_id }
+        }
+      }]
+    })
+  }
 
   delivery_policies = {
     for name in keys(local.roles) : name => jsonencode({
@@ -395,7 +401,7 @@ resource "aws_iam_role" "this" {
   name                  = each.value.name != null ? each.value.name : each.key
   path                  = each.value.path
   description           = each.value.description != null ? each.value.description : "Logs the delivery status of the topic ${each.key}."
-  assume_role_policy    = local.assume_role_policy
+  assume_role_policy    = local.assume_role_policies[each.key]
   max_session_duration  = each.value.max_session_duration
   permissions_boundary  = each.value.permissions_boundary
   force_detach_policies = each.value.force_detach_policies

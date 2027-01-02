@@ -190,9 +190,10 @@ Email and SMS are not among them. SNS logs with a role, which the module makes a
   [terraform-aws-cloudwatch-log-group](https://github.com/libre-devops/terraform-aws-cloudwatch-log-group), as the
   [complete example](./examples/complete) does. `delivery_status_log_groups_exist = true` then takes `logs:CreateLogGroup`
   [off the role](https://docs.aws.amazon.com/sns/latest/dg/topics-attrib-prereq.html).
-- The role has one policy, `delivery-status`, for the log groups of its own topic. It trusts SNS with no
-  condition on the topic. Only someone with `iam:PassRole` on the role can give it to a topic, and only to
-  [one in the same account](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html).
+- The role has one policy, `delivery-status`, for the log groups of its own topic. SNS may assume it for
+  that topic in this account and no other: the trust has `aws:SourceArn` and `aws:SourceAccount`, as the
+  [confused deputy page of IAM](https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html) asks of a
+  role that a service assumes.
 - A role's name has [up to 64 characters](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html) and a topic's
   [up to 256](https://docs.aws.amazon.com/sns/latest/api/API_CreateTopic.html), so a longer topic name needs `role.name`.
 - `role` also takes a path, a permissions boundary, tags, and more policies in `policy_arns`, `policies` and
